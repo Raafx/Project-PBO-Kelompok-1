@@ -100,7 +100,8 @@ operasional lama, lalu membangun satu tahun histori baru memakai produk Indonesi
 | `GET` | `/api/v1/products/barcode/{barcode}` | Lookup scanner |
 | `GET` | `/api/v1/members/by-phone/{phone}` | Lookup member |
 | `POST` | `/api/v1/vouchers/validate` | Validasi voucher |
-| `POST` | `/api/v1/sales/checkout` | Simpan transaksi selesai |
+| `POST` | `/api/v1/sales/quote` | Hitung harga, promo, dan pajak keranjang sebelum pembayaran |
+| `POST` | `/api/v1/sales/checkout` | Simpan transaksi selesai. Jika `expected_total` berbeda dari total terbaru, API mengembalikan 409. |
 | `POST` | `/api/v1/sales/hold` | Simpan transaksi hold |
 | `GET` | `/api/v1/sales/holds` | Daftar transaksi hold |
 | `POST` | `/api/v1/auth/login` | Login dan membuat sesi 12 jam |

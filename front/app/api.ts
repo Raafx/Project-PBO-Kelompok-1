@@ -49,6 +49,7 @@ export type CheckoutRequest = {
   cashier_code: string;
   member_phone?: string;
   items: Array<{ barcode: string; quantity: number }>;
+  expected_total?: number;
   payment: {
     method:
       | "cash"
@@ -67,13 +68,16 @@ export type CheckoutRequest = {
   };
 };
 
-export type CheckoutResponse = {
-  id: string;
-  transaction_no: string;
+export type SaleQuote = {
   subtotal: number;
   discount: number;
   tax: number;
   total: number;
+};
+
+export type CheckoutResponse = SaleQuote & {
+  id: string;
+  transaction_no: string;
   payment: {
     change_amount: number | null;
   } | null;
@@ -603,6 +607,13 @@ function adminAuthorizationHeaders(): Record<string, string> {
   return allowDevActor ? { "X-Actor-Code": adminActorCode } : {};
 }
 
+export class ApiRequestError extends Error {
+  constructor(message: string, readonly status: number) {
+    super(message);
+    this.name = "ApiRequestError";
+  }
+}
+
 export async function apiRequest<T>(path: string, init?: RequestInit): Promise<T> {
   if (!configuredBaseUrl) throw new Error("API backend belum dikonfigurasi");
   const controller = new AbortController();
@@ -637,8 +648,9 @@ export async function apiRequest<T>(path: string, init?: RequestInit): Promise<T
       const problem = (await response.json().catch(() => null)) as {
         detail?: string;
       } | null;
-      throw new Error(
+      throw new ApiRequestError(
         problem?.detail || `Permintaan gagal (${response.status})`,
+        response.status,
       );
     }
     if (response.status === 204) return undefined as T;
@@ -688,8 +700,17 @@ export function saveCheckout(payload: CheckoutRequest, idempotencyKey: string) {
   });
 }
 
+export function loadSaleQuote(items: CheckoutRequest["items"], signal?: AbortSignal) {
+  return apiRequest<SaleQuote>("/sales/quote", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ items }),
+    signal,
+  });
+}
+
 export function saveHold(
-  payload: Omit<CheckoutRequest, "payment"> & { notes?: string },
+  payload: Omit<CheckoutRequest, "payment" | "expected_total"> & { notes?: string },
 ) {
   return apiRequest<SaleDetail>("/sales/hold", {
     method: "POST",

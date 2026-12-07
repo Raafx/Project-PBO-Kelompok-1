@@ -141,6 +141,18 @@ class SaleBaseCreate(BaseModel):
 
 class CheckoutCreate(SaleBaseCreate):
     payment: PaymentCreate
+    expected_total: int | None = Field(default=None, ge=0)
+
+
+class SaleQuoteCreate(BaseModel):
+    items: list[SaleLineCreate] = Field(min_length=1, max_length=200)
+
+
+class SaleQuote(BaseModel):
+    subtotal: int
+    discount: int
+    tax: int
+    total: int
 
 
 class HoldCreate(SaleBaseCreate):

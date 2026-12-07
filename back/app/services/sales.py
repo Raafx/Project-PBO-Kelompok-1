@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections import defaultdict
 from collections.abc import Mapping
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from secrets import token_hex
 
@@ -23,9 +23,9 @@ from app.models import (
     StockMovement,
     Store,
 )
-from app.schemas import CheckoutCreate, HoldCreate
+from app.schemas import CheckoutCreate, HoldCreate, SaleLineCreate, SaleQuote
 from app.services.access import ensure_permission
-from app.services.payment_rules import PaymentRejected, PaymentRule, validate_payment
+from app.services.payment_rules import PaymentRule, validate_payment
 from app.services.pricing import best_discount
 
 
@@ -64,20 +64,29 @@ def _resolve_context(
     return store, cashier, member
 
 
-def _build_items(
-    session: Session, requested_items: list
-) -> tuple[list[SaleItem], int, int, int, dict[str, Product]]:
+@dataclass(frozen=True)
+class PricedCart:
+    items: list[SaleItem]
+    products_by_barcode: dict[str, Product]
+    item_count: int
+    quote: SaleQuote
+
+
+def _price_cart(
+    session: Session, requested_items: list[SaleLineCreate], *, lock_stock: bool = False
+) -> PricedCart:
     quantities: dict[str, int] = defaultdict(int)
     for item in requested_items:
         quantities[item.barcode] += item.quantity
         if quantities[item.barcode] > 999:
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, "Jumlah produk maksimal 999")
 
-    products = session.scalars(
-        select(Product)
-        .where(Product.barcode.in_(quantities), Product.is_active.is_(True))
-        .with_for_update()
-    ).all()
+    product_query = select(Product).where(
+        Product.barcode.in_(quantities), Product.is_active.is_(True)
+    )
+    if lock_stock:
+        product_query = product_query.with_for_update()
+    products = session.scalars(product_query).all()
     products_by_barcode = {product.barcode: product for product in products}
     missing = sorted(set(quantities) - set(products_by_barcode))
     if missing:
@@ -122,7 +131,17 @@ def _build_items(
                 subtotal=line_total - discount,
             )
         )
-    return items, subtotal, total_discount, item_count, products_by_barcode
+    tax, total = _tax_total(session, subtotal - total_discount)
+    return PricedCart(
+        items,
+        products_by_barcode,
+        item_count,
+        SaleQuote(subtotal=subtotal, discount=total_discount, tax=tax, total=total),
+    )
+
+
+def quote_cart(session: Session, items: list[SaleLineCreate]) -> SaleQuote:
+    return _price_cart(session, items).quote
 
 
 def _tax_total(session: Session, net_amount: int) -> tuple[int, int]:
@@ -155,14 +174,13 @@ def checkout(
     store, cashier, member = _resolve_context(
         session, payload.store_code, payload.cashier_code, payload.member_phone
     )
-    items, subtotal, discount, item_count, products_by_barcode = _build_items(
-        session, payload.items
-    )
-    tax, total = _tax_total(session, subtotal - discount)
-    try:
-        payment_fields = validate_payment(payload.payment, total, payment_rules)
-    except PaymentRejected as exc:
-        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
+    cart = _price_cart(session, payload.items, lock_stock=True)
+    total = cart.quote.total
+    if payload.expected_total is not None and payload.expected_total != total:
+        raise HTTPException(
+            status.HTTP_409_CONFLICT, "Total berubah. Periksa kembali nominal pembayaran."
+        )
+    payment_fields = validate_payment(payload.payment, total, payment_rules)
     payment = Payment(
         method=payload.payment.method.value,
         amount=total,
@@ -183,19 +201,19 @@ def checkout(
         ),
         member_id=member.id if member else None,
         status="completed",
-        subtotal=subtotal,
-        discount=discount,
-        tax=tax,
+        subtotal=cart.quote.subtotal,
+        discount=cart.quote.discount,
+        tax=cart.quote.tax,
         rounding=0,
         total=total,
-        item_count=item_count,
-        items=items,
+        item_count=cart.item_count,
+        items=cart.items,
         payment=payment,
     )
     session.add(sale)
     session.flush()
-    for item in items:
-        product = products_by_barcode[item.barcode]
+    for item in cart.items:
+        product = cart.products_by_barcode[item.barcode]
         product.stock -= item.quantity
         session.add(
             StockMovement(
@@ -223,8 +241,7 @@ def hold(session: Session, payload: HoldCreate) -> Sale:
     store, cashier, member = _resolve_context(
         session, payload.store_code, payload.cashier_code, payload.member_phone
     )
-    items, subtotal, discount, item_count, _ = _build_items(session, payload.items)
-    tax, total = _tax_total(session, subtotal - discount)
+    cart = _price_cart(session, payload.items)
     sale = Sale(
         transaction_no=_transaction_number("HOLD"),
         store_id=store.id,
@@ -238,14 +255,14 @@ def hold(session: Session, payload: HoldCreate) -> Sale:
         ),
         member_id=member.id if member else None,
         status="held",
-        subtotal=subtotal,
-        discount=discount,
-        tax=tax,
+        subtotal=cart.quote.subtotal,
+        discount=cart.quote.discount,
+        tax=cart.quote.tax,
         rounding=0,
-        total=total,
-        item_count=item_count,
+        total=cart.quote.total,
+        item_count=cart.item_count,
         notes=payload.notes,
-        items=items,
+        items=cart.items,
     )
     session.add(sale)
     session.commit()

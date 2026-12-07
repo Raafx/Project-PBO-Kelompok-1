@@ -9,7 +9,7 @@ export type ShortcutId =
   | "lock"
   | "paymentCash"
   | "paymentQris"
-  | "paymentDebit"
+  | "paymentEdc"
   | "paymentCredit"
   | "paymentWallet"
   | "paymentVoucher";
@@ -28,7 +28,7 @@ export const shortcutRegistry: Record<ShortcutId, ShortcutDefinition> = {
   help: { id: "help", label: "F1", key: "F1", description: "Bantuan pintasan" },
   catalog: { id: "catalog", label: "F2", key: "F2", description: "Buka katalog" },
   member: { id: "member", label: "F4", key: "F4", description: "Cari member" },
-  discount: { id: "discount", label: "F6", key: "F6", description: "Atur diskon" },
+  discount: { id: "discount", label: "F6", key: "F6", description: "Lihat diskon promo" },
   hold: { id: "hold", label: "F7", key: "F7", description: "Simpan transaksi" },
   recall: { id: "recall", label: "F8", key: "F8", description: "Panggil transaksi" },
   lock: { id: "lock", label: "F9", key: "F9", description: "Kunci kasir" },
@@ -51,14 +51,14 @@ export const shortcutRegistry: Record<ShortcutId, ShortcutDefinition> = {
     shift: true,
     description: "Pilih QRIS",
   },
-  paymentDebit: {
-    id: "paymentDebit",
+  paymentEdc: {
+    id: "paymentEdc",
     label: "Ctrl+Shift+3",
     keycap: "3",
     key: "3",
     ctrl: true,
     shift: true,
-    description: "Pilih debit",
+    description: "Pilih EDC",
   },
   paymentCredit: {
     id: "paymentCredit",
@@ -100,16 +100,7 @@ export const helpShortcuts: ShortcutId[] = [
   "payment",
   "paymentCash",
   "paymentQris",
-  "paymentDebit",
-  "paymentCredit",
-  "paymentWallet",
-  "paymentVoucher",
-];
-
-export const paymentShortcutIds: ShortcutId[] = [
-  "paymentCash",
-  "paymentQris",
-  "paymentDebit",
+  "paymentEdc",
   "paymentCredit",
   "paymentWallet",
   "paymentVoucher",

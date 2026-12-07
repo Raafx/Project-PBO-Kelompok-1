@@ -57,13 +57,13 @@ import {
 import {
   helpShortcuts,
   matchesShortcut,
-  paymentShortcutIds,
   shortcutRegistry,
   type ShortcutId,
 } from "./shortcuts";
 import { ScannerDetector } from "./scanner-detector";
 import {
   isApiConfigured,
+  ApiRequestError,
   addShiftCashMovement,
   closeCashierShift,
   deleteHold,
@@ -72,6 +72,7 @@ import {
   loadHolds,
   loadPosConfig,
   loadProducts,
+  loadSaleQuote,
   logoutAccount,
   lookupMember,
   openCashierShift,
@@ -87,6 +88,8 @@ import {
   type ShiftSummary,
   type PosConfig,
   type CheckoutResponse,
+  type CheckoutRequest,
+  type SaleQuote,
 } from "./api";
 import { readSessionUser } from "./access";
 import PilihanCari from "./PilihanCari";
@@ -217,7 +220,7 @@ const fallbackProducts: Product[] = [
   },
 ];
 
-const initialCart: CartItem[] = [
+const initialCart: CartItem[] = isApiConfigured ? [] : [
   { ...fallbackProducts[0], qty: 4 },
   { ...fallbackProducts[1], qty: 2 },
   { ...fallbackProducts[2], qty: 1 },
@@ -230,10 +233,15 @@ const paymentMethods: Array<{
   id: PaymentMethod;
   label: string;
   icon: LucideIcon;
+  shortcut?: ShortcutId;
 }> = [
-  { id: "cash", label: "Tunai", icon: Banknote },
-  { id: "qris", label: "QRIS", icon: QrCode },
-  { id: "edc", label: "EDC", icon: CreditCard },
+  { id: "cash", label: "Tunai", icon: Banknote, shortcut: "paymentCash" },
+  { id: "qris", label: "QRIS", icon: QrCode, shortcut: "paymentQris" },
+  { id: "edc", label: "EDC", icon: CreditCard, shortcut: "paymentEdc" },
+  { id: "debit", label: "Debit", icon: CreditCard },
+  { id: "credit", label: "Kredit", icon: CreditCard, shortcut: "paymentCredit" },
+  { id: "wallet", label: "E-Wallet", icon: Wallet, shortcut: "paymentWallet" },
+  { id: "voucher", label: "Voucher", icon: Ticket, shortcut: "paymentVoucher" },
 ];
 
 const rupiah = new Intl.NumberFormat("id-ID", {
@@ -321,7 +329,7 @@ export default function HalamanKasir() {
   const [edcCardNumber, setEdcCardNumber] = useState("");
   const [cardConfirmed, setCardConfirmed] = useState(false);
   const [voucherCode, setVoucherCode] = useState("");
-  const [voucherConfirmed, setVoucherConfirmed] = useState(false);
+  const [validatedVoucherCode, setValidatedVoucherCode] = useState("");
   const [voucherError, setVoucherError] = useState("");
   const [paymentMessage, setPaymentMessage] = useState("");
   const [dialog, setDialog] = useState<DialogName>(null);
@@ -369,25 +377,60 @@ export default function HalamanKasir() {
   });
   const hardwareScanRef = useRef<(value: string) => void>(() => undefined);
   const checkoutKeyRef = useRef("");
+  const checkoutInFlight = useRef(false);
 
-  // Hitungan ini untuk pratinjau di layar. Saat bayar, backend menghitung ulang
-  // dari harga produk di database sebelum transaksi disimpan.
-  const subtotal = useMemo(
+  const [quoteVersion, setQuoteVersion] = useState(0);
+  const [confirmedTotal, setConfirmedTotal] = useState<number>();
+  const [quoteResult, setQuoteResult] = useState<{
+    items: CheckoutRequest["items"];
+    version: number;
+  } & ({ quote: SaleQuote; error?: never } | { quote?: never; error: string })>();
+  const quoteItems = useMemo(
+    () => cart.map(({ barcode, qty }) => ({ barcode, quantity: qty })),
+    [cart],
+  );
+  useEffect(() => {
+    if (!isApiConfigured || !cashierCode || !quoteItems.length) return;
+    const controller = new AbortController();
+    const key = { items: quoteItems, version: quoteVersion };
+    void loadSaleQuote(quoteItems, controller.signal).then(
+      (quote) => {
+        if (!controller.signal.aborted) setQuoteResult({ ...key, quote });
+      },
+      (error: unknown) => {
+        if (!controller.signal.aborted) {
+          setQuoteResult({
+            ...key,
+            error: error instanceof Error ? error.message : "Total gagal dimuat.",
+          });
+        }
+      },
+    );
+    return () => controller.abort();
+  }, [cashierCode, quoteItems, quoteVersion]);
+  const currentQuote =
+    quoteResult?.items === quoteItems && quoteResult.version === quoteVersion
+      ? quoteResult
+      : undefined;
+  const quote = currentQuote?.quote;
+  const localSubtotal = useMemo(
     () => cart.reduce((sum, item) => sum + item.price * item.qty, 0),
     [cart],
   );
-  const discount = 0;
-  const tax = posConfig.tax_rate
+  const localTax = posConfig.tax_rate
     ? posConfig.tax_included
       ? Math.floor(
-          ((subtotal - discount) * posConfig.tax_rate) /
+          (localSubtotal * posConfig.tax_rate) /
             (100 + posConfig.tax_rate),
         )
-      : Math.floor(((subtotal - discount) * posConfig.tax_rate) / 100)
+      : Math.floor((localSubtotal * posConfig.tax_rate) / 100)
     : 0;
+  const subtotal = quote?.subtotal ?? localSubtotal;
+  const discount = quote?.discount ?? 0;
+  const tax = quote?.tax ?? localTax;
   const rounding = 0;
   const total =
-    subtotal - discount + (posConfig.tax_included ? 0 : tax) + rounding;
+    quote?.total ?? localSubtotal + (posConfig.tax_included ? 0 : localTax);
   const totalQty = useMemo(
     () => cart.reduce((sum, item) => sum + item.qty, 0),
     [cart],
@@ -396,29 +439,33 @@ export default function HalamanKasir() {
   const effectiveReceived = receivedText ? received : total;
   const change = effectiveReceived - total;
   const cashShort = Boolean(receivedText) && received < total;
-  const methodReady =
-    paymentMethod === "cash"
-      ? !cashShort && !cashInputError
-      : paymentMethod === "qris"
-        ? qrisConfirmed && approvalCode.trim().length >= 4
-        : paymentMethod === "edc"
-          ? cardConfirmed &&
-            /^\d{12,19}$/.test(edcCardNumber) &&
-            approvalCode.trim().length >= 4
-          : paymentMethod === "wallet"
-            ? walletConfirmed
-            : paymentMethod === "debit" || paymentMethod === "credit"
-              ? cardConfirmed
-              : voucherConfirmed;
+  const pricingReady = !isApiConfigured || Boolean(quote);
+  const paidCurrentTotal = pricingReady && confirmedTotal === total;
+  const voucherConfirmed = paidCurrentTotal && Boolean(validatedVoucherCode) &&
+    validatedVoucherCode === voucherCode.trim().toUpperCase();
+  const methodReady = {
+    cash: pricingReady && !cashShort && !cashInputError,
+    qris: paidCurrentTotal && qrisConfirmed && approvalCode.trim().length >= 4,
+    edc: paidCurrentTotal && cardConfirmed && /^\d{12,19}$/.test(edcCardNumber) &&
+      approvalCode.trim().length >= 4,
+    wallet: paidCurrentTotal && walletConfirmed,
+    debit: paidCurrentTotal && cardConfirmed,
+    credit: paidCurrentTotal && cardConfirmed,
+    voucher: voucherConfirmed,
+  }[paymentMethod];
   const checkoutReason =
-    cart.length === 0 ? "Keranjang masih kosong" : paymentMessage;
+    cart.length === 0
+      ? "Keranjang masih kosong"
+      : currentQuote?.error ||
+        paymentMessage ||
+        (isApiConfigured && !quote ? "Menghitung total dari server…" : "");
   const canCheckout = cart.length > 0 && methodReady;
   const presets = useMemo(() => tenderPresets(total), [total]);
   const availablePaymentMethods = useMemo(() => {
     const configured = paymentMethods.filter((method) =>
       posConfig.payment_methods.includes(method.id),
     );
-    return configured.length ? configured : paymentMethods;
+    return configured.length ? configured : paymentMethods.slice(0, 3);
   }, [posConfig.payment_methods]);
   const filteredProducts = useMemo(() => {
     const normalized = catalogQuery.trim().toLocaleLowerCase("id-ID");
@@ -452,11 +499,11 @@ export default function HalamanKasir() {
       .toLocaleLowerCase("id-ID");
     if (!raw) return null;
     return (
-      products.find((product) => product.barcode === raw) ??
+      products.find((product) => product.barcode.toLocaleLowerCase("id-ID") === raw) ??
       products.find(
         (product) =>
           product.name.toLocaleLowerCase("id-ID").includes(raw) ||
-          product.barcode.includes(raw),
+          product.barcode.toLocaleLowerCase("id-ID").includes(raw),
       ) ??
       null
     );
@@ -568,10 +615,13 @@ export default function HalamanKasir() {
       .then(([items, config]) => {
         if (items.length) setProducts(items);
         setPosConfig(config);
+        const configured = paymentMethods.filter((method) =>
+          config.payment_methods.includes(method.id),
+        );
         setPaymentMethod((current) =>
-          config.payment_methods.includes(current)
+          configured.some((method) => method.id === current)
             ? current
-            : config.payment_methods[0] || "cash",
+            : configured[0]?.id ?? "cash",
         );
       })
       .catch((error: unknown) => {
@@ -820,7 +870,7 @@ export default function HalamanKasir() {
     const normalized = term.toLocaleLowerCase("id-ID");
     const exact = products.find(
       (product) =>
-        product.barcode === normalized ||
+        product.barcode.toLocaleLowerCase("id-ID") === normalized ||
         product.name.toLocaleLowerCase("id-ID") === normalized,
     );
     const match =
@@ -828,7 +878,7 @@ export default function HalamanKasir() {
       products.find(
         (product) =>
           product.name.toLocaleLowerCase("id-ID").includes(normalized) ||
-          product.barcode.includes(normalized),
+          product.barcode.toLocaleLowerCase("id-ID").includes(normalized),
       );
 
     if (!match) {
@@ -1097,12 +1147,26 @@ export default function HalamanKasir() {
       if (method === "edc") setCardConfirmed(false);
       if (method === "wallet") setWalletConfirmed(false);
       if (method === "debit" || method === "credit") setCardConfirmed(false);
-      if (method === "voucher") setVoucherConfirmed(false);
+      if (method === "voucher") setValidatedVoucherCode("");
       if (method === "qris" || method === "edc") setApprovalCode("");
     }
     setPaymentMethod(method);
     setPaymentMessage("");
     setVoucherError("");
+  }
+
+  function showPromotionStatus() {
+    if (currentQuote?.error) {
+      setQuoteVersion((version) => version + 1);
+      return;
+    }
+    showToast(
+      !pricingReady && cart.length
+        ? "Menghitung promo dari server…"
+        : discount > 0
+          ? `Diskon promo: ${money(discount)}`
+          : "Keranjang belum mendapatkan diskon promo.",
+    );
   }
 
   function focusPaymentRequirement() {
@@ -1139,7 +1203,8 @@ export default function HalamanKasir() {
       setDialog("receipt");
       return;
     }
-    if (isSaving) return;
+    if (!quote || checkoutInFlight.current || isSaving) return;
+    checkoutInFlight.current = true;
     setIsSaving(true);
     setPaymentMessage("");
     if (liveSessionId) {
@@ -1156,10 +1221,8 @@ export default function HalamanKasir() {
           member_phone: memberFound
             ? memberPhone.replace(/\D/g, "")
             : undefined,
-          items: cart.map((item) => ({
-            barcode: item.barcode,
-            quantity: item.qty,
-          })),
+          items: quoteItems,
+          expected_total: quote.total,
           payment: {
             method: paymentMethod,
             received_amount:
@@ -1193,12 +1256,23 @@ export default function HalamanKasir() {
       setReceiptSummary(sale);
       setDialog("receipt");
     } catch (error) {
+      if (error instanceof ApiRequestError && error.status === 409) {
+        setQuoteVersion((version) => version + 1);
+        setConfirmedTotal(undefined);
+        setReceivedText("");
+        setQrisConfirmed(false);
+        setWalletConfirmed(false);
+        setCardConfirmed(false);
+        setValidatedVoucherCode("");
+        setDialog(null);
+      }
       const message =
         error instanceof Error ? error.message : "Transaksi gagal disimpan";
       setPaymentMessage(message);
       setAnnouncement(message);
       showToast(message);
     } finally {
+      checkoutInFlight.current = false;
       setIsSaving(false);
     }
   }
@@ -1208,6 +1282,10 @@ export default function HalamanKasir() {
       setPaymentMessage("Keranjang masih kosong");
       setAnnouncement("Keranjang masih kosong.");
       focusScan();
+      return;
+    }
+    if (!pricingReady) {
+      setAnnouncement(checkoutReason);
       return;
     }
     if (!methodReady) {
@@ -1233,6 +1311,7 @@ export default function HalamanKasir() {
   }
 
   function confirmDigitalPayment() {
+    if (!pricingReady) return;
     // TODO: ganti konfirmasi manual ini dengan callback gateway pembayaran backend.
     if (paymentMethod === "qris" && approvalCode.trim().length < 4) {
       setPaymentMessage("Nomor approval QRIS minimal 4 karakter");
@@ -1241,6 +1320,7 @@ export default function HalamanKasir() {
     }
     if (paymentMethod === "qris") setQrisConfirmed(true);
     if (paymentMethod === "wallet") setWalletConfirmed(true);
+    setConfirmedTotal(total);
     setPaymentMessage("");
     setAnnouncement(
       `${paymentMethod === "qris" ? "QRIS" : "E-Wallet"} diterima.`,
@@ -1249,6 +1329,7 @@ export default function HalamanKasir() {
   }
 
   function confirmCardPayment() {
+    if (!pricingReady) return;
     if (paymentMethod === "edc") {
       if (!/^\d{12,19}$/.test(edcCardNumber)) {
         setPaymentMessage("Nomor kartu EDC harus 12 sampai 19 digit");
@@ -1262,22 +1343,25 @@ export default function HalamanKasir() {
       }
     }
     setCardConfirmed(true);
+    setConfirmedTotal(total);
     setPaymentMessage("");
     setAnnouncement("Transaksi EDC dikonfirmasi.");
     window.requestAnimationFrame(() => payRef.current?.focus());
   }
 
   async function confirmVoucher() {
+    if (!pricingReady) return;
     const normalizedCode = voucherCode.trim().toUpperCase();
     if (!/^[A-Z0-9-]{4,24}$/.test(normalizedCode)) {
-      setVoucherConfirmed(false);
+      setValidatedVoucherCode("");
       setVoucherError("Kode voucher minimal 4 karakter alfanumerik");
       setAnnouncement("Kode voucher tidak valid.");
       voucherRef.current?.focus();
       return;
     }
     if (!isApiConfigured) {
-      setVoucherConfirmed(true);
+      setValidatedVoucherCode(normalizedCode);
+      setConfirmedTotal(total);
       setVoucherError("");
       setPaymentMessage("");
       setAnnouncement("Voucher dikonfirmasi.");
@@ -1286,7 +1370,8 @@ export default function HalamanKasir() {
     }
     try {
       const result = await validateVoucher(normalizedCode, total);
-      setVoucherConfirmed(result.valid);
+      setValidatedVoucherCode(result.valid ? normalizedCode : "");
+      setConfirmedTotal(result.valid ? total : undefined);
       setVoucherError(result.valid ? "" : result.message);
       setPaymentMessage("");
       setAnnouncement(result.message);
@@ -1296,7 +1381,7 @@ export default function HalamanKasir() {
     } catch (error) {
       const message =
         error instanceof Error ? error.message : "Voucher gagal divalidasi";
-      setVoucherConfirmed(false);
+      setValidatedVoucherCode("");
       setVoucherError(message);
       setAnnouncement(message);
       voucherRef.current?.focus();
@@ -1311,7 +1396,10 @@ export default function HalamanKasir() {
     setMemberPhone("");
     setMemberFound(false);
     setMember(null);
-    setPaymentMethod("cash");
+    setPaymentMethod(
+      availablePaymentMethods.find((method) => method.id === "cash")?.id ??
+        availablePaymentMethods[0].id,
+    );
     setCashInputError("");
     setPresetIndex(-1);
     setQrisConfirmed(false);
@@ -1321,8 +1409,9 @@ export default function HalamanKasir() {
     setEdcCardNumber("");
     setCardConfirmed(false);
     setVoucherCode("");
-    setVoucherConfirmed(false);
+    setValidatedVoucherCode("");
     setVoucherError("");
+    setConfirmedTotal(undefined);
     setPaymentMessage("");
     setPendingMultiplier(1);
     setReceiptTransactionNo("");
@@ -1590,7 +1679,7 @@ export default function HalamanKasir() {
     }
     if (matchesShortcut(nativeEvent, "discount")) {
       event.preventDefault();
-      showToast("Diskon siap dihubungkan ke aturan promo backend.");
+      showPromotionStatus();
       return;
     }
     if (matchesShortcut(nativeEvent, "hold")) {
@@ -1614,20 +1703,19 @@ export default function HalamanKasir() {
       return;
     }
 
-    const paymentIndex = paymentShortcutIds.findIndex((id) =>
-      matchesShortcut(nativeEvent, id),
+    const paymentShortcut = paymentMethods.find((method) =>
+      method.shortcut && matchesShortcut(nativeEvent, method.shortcut),
     );
-    if (paymentIndex >= 0) {
+    if (paymentShortcut) {
       event.preventDefault();
-      const method = paymentMethods[paymentIndex];
       const availableIndex = availablePaymentMethods.findIndex(
-        (item) => item.id === method.id,
+        (item) => item.id === paymentShortcut.id,
       );
       if (availableIndex < 0) {
-        showToast(`${method.label} sedang dinonaktifkan.`);
+        showToast(`${paymentShortcut.label} sedang dinonaktifkan.`);
         return;
       }
-      selectPaymentMethod(method.id);
+      selectPaymentMethod(paymentShortcut.id);
       window.requestAnimationFrame(() =>
         paymentRefs.current[availableIndex]?.focus(),
       );
@@ -1654,7 +1742,7 @@ export default function HalamanKasir() {
     }
   }
 
-  const selectedPayment = availablePaymentMethods.find(
+  const selectedPayment = paymentMethods.find(
     (method) => method.id === paymentMethod,
   )!;
   const formattedTime = now
@@ -2061,9 +2149,7 @@ export default function HalamanKasir() {
                 shortcutId="discount"
                 label="Diskon"
                 icon={Percent}
-                onClick={() =>
-                  showToast("Diskon siap dihubungkan ke aturan promo backend.")
-                }
+                onClick={showPromotionStatus}
               />
               <FunctionButton
                 id="hold-button"
@@ -2211,7 +2297,9 @@ export default function HalamanKasir() {
                       data-method={method.id}
                       role="radio"
                       aria-checked={active}
-                      aria-keyshortcuts={`Control+Shift+${index + 1}`}
+                      aria-keyshortcuts={method.shortcut
+                        ? `Control+Shift+${shortcutRegistry[method.shortcut].key}`
+                        : undefined}
                       tabIndex={active ? 4 : -1}
                       onKeyDown={(event) => handlePaymentKeyDown(event, index)}
                       onFocus={() => setFocusArea("payment")}
@@ -2409,7 +2497,27 @@ export default function HalamanKasir() {
                   <div className="digital-icon">
                     <selectedPayment.icon size={22} />
                   </div>
-                  <div><b>Pembayaran digital</b></div>
+                  <button
+                    type="button"
+                    className="button confirm-payment-button"
+                    onClick={confirmDigitalPayment}
+                  >
+                    {walletConfirmed && confirmedTotal === total
+                      ? "E-Wallet dikonfirmasi"
+                      : "Konfirmasi E-Wallet"}
+                  </button>
+                </div>
+              ) : paymentMethod === "debit" || paymentMethod === "credit" ? (
+                <div className="method-confirm-card">
+                  <button
+                    type="button"
+                    className="button confirm-payment-button"
+                    onClick={confirmCardPayment}
+                  >
+                    {cardConfirmed && confirmedTotal === total
+                      ? `${selectedPayment.label} dikonfirmasi`
+                      : `Konfirmasi ${selectedPayment.label}`}
+                  </button>
                 </div>
               ) : (
                 <div className="method-confirm-card">
@@ -2426,7 +2534,7 @@ export default function HalamanKasir() {
                         setVoucherCode(
                           event.target.value.toUpperCase().slice(0, 24),
                         );
-                        setVoucherConfirmed(false);
+                        setValidatedVoucherCode("");
                         setVoucherError("");
                         setPaymentMessage("");
                       }}
@@ -2485,6 +2593,15 @@ export default function HalamanKasir() {
               <p id="checkout-reason" className="checkout-reason visible">
                 {checkoutReason}
               </p>
+            )}
+            {currentQuote?.error && (
+              <button
+                type="button"
+                className="button"
+                onClick={() => setQuoteVersion((version) => version + 1)}
+              >
+                Hitung ulang
+              </button>
             )}
           </div>
         </section>
@@ -2938,10 +3055,10 @@ export default function HalamanKasir() {
                 <b>{money(receiptSummary?.discount || 0)}</b>
               </span>
             ) : null}
-            {(receiptSummary?.tax || tax) > 0 ? (
+            {(receiptSummary?.tax ?? tax) > 0 ? (
               <span>
                 <small>PPN</small>
-                <b>{money(receiptSummary?.tax || tax)}</b>
+                <b>{money(receiptSummary?.tax ?? tax)}</b>
               </span>
             ) : null}
           </div>

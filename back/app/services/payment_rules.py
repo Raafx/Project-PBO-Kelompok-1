@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -19,6 +20,13 @@ class VoucherTerms:
     starts_at: datetime | None
     ends_at: datetime | None
     min_purchase: int
+
+    def allows(self, total: int, now: datetime) -> bool:
+        return (
+            total >= self.min_purchase
+            and (self.starts_at is None or self.starts_at <= now)
+            and (self.ends_at is None or self.ends_at >= now)
+        )
 
 
 class VoucherFinder(Protocol):
@@ -39,38 +47,47 @@ class PaymentRule(Protocol):
     def __call__(self, payment: PaymentCreate, total: int) -> PaymentFields: ...
 
 
-def cash(payment: PaymentCreate, total: int) -> PaymentFields:
-    received = total if payment.received_amount is None else payment.received_amount
-    if received < total:
-        raise PaymentRejected("Uang diterima kurang")
-    return PaymentFields(received_amount=received, change_amount=received - total)
+class PaymentStrategy(ABC):
+    @abstractmethod
+    def __call__(self, payment: PaymentCreate, total: int) -> PaymentFields:
+        """Kembalikan data pembayaran atau naikkan PaymentRejected."""
 
 
-def qris(payment: PaymentCreate, _total: int) -> PaymentFields:
-    approval = (payment.approval_code or "").strip()
-    if not payment.confirmed:
-        raise PaymentRejected("Pembayaran QRIS belum dikonfirmasi")
-    if len(approval) < 4:
-        raise PaymentRejected("Nomor approval QRIS wajib diisi")
-    return PaymentFields(approval_code=approval)
+class CashRule(PaymentStrategy):
+    def __call__(self, payment: PaymentCreate, total: int) -> PaymentFields:
+        received = total if payment.received_amount is None else payment.received_amount
+        if received < total:
+            raise PaymentRejected("Uang diterima kurang")
+        return PaymentFields(received_amount=received, change_amount=received - total)
 
 
-def edc(payment: PaymentCreate, _total: int) -> PaymentFields:
-    approval = (payment.approval_code or "").strip()
-    card_digits = "".join(char for char in (payment.card_number or "") if char.isdigit())
-    if payment.card_type not in {"debit", "credit"}:
-        raise PaymentRejected("Pilih jenis kartu Debit atau Kredit")
-    if not 12 <= len(card_digits) <= 19:
-        raise PaymentRejected("Nomor kartu EDC harus 12 sampai 19 digit")
-    if len(approval) < 4:
-        raise PaymentRejected("Nomor approval EDC wajib diisi")
-    if not payment.confirmed:
-        raise PaymentRejected("Pembayaran EDC belum dikonfirmasi")
-    return PaymentFields(
-        approval_code=approval,
-        card_type=payment.card_type,
-        card_last4=card_digits[-4:],
-    )
+class QrisRule(PaymentStrategy):
+    def __call__(self, payment: PaymentCreate, total: int) -> PaymentFields:
+        approval = (payment.approval_code or "").strip()
+        if not payment.confirmed:
+            raise PaymentRejected("Pembayaran QRIS belum dikonfirmasi")
+        if len(approval) < 4:
+            raise PaymentRejected("Nomor approval QRIS wajib diisi")
+        return PaymentFields(approval_code=approval)
+
+
+class EdcRule(PaymentStrategy):
+    def __call__(self, payment: PaymentCreate, total: int) -> PaymentFields:
+        approval = (payment.approval_code or "").strip()
+        card_digits = "".join(char for char in (payment.card_number or "") if char.isdigit())
+        if payment.card_type not in {"debit", "credit"}:
+            raise PaymentRejected("Pilih jenis kartu Debit atau Kredit")
+        if not 12 <= len(card_digits) <= 19:
+            raise PaymentRejected("Nomor kartu EDC harus 12 sampai 19 digit")
+        if len(approval) < 4:
+            raise PaymentRejected("Nomor approval EDC wajib diisi")
+        if not payment.confirmed:
+            raise PaymentRejected("Pembayaran EDC belum dikonfirmasi")
+        return PaymentFields(
+            approval_code=approval,
+            card_type=payment.card_type,
+            card_last4=card_digits[-4:],
+        )
 
 
 def non_cash(payment: PaymentCreate, _total: int) -> PaymentFields:
@@ -79,28 +96,23 @@ def non_cash(payment: PaymentCreate, _total: int) -> PaymentFields:
     return PaymentFields()
 
 
-class VoucherRule:
+class VoucherRule(PaymentStrategy):
     def __init__(self, finder: VoucherFinder) -> None:
-        self.finder = finder
+        self._finder = finder
 
     def __call__(self, payment: PaymentCreate, total: int) -> PaymentFields:
         code = (payment.voucher_code or "").strip().upper()
-        voucher = self.finder.find_active(code)
+        voucher = self._finder.find_active(code)
         now = datetime.now(UTC).replace(tzinfo=None)
-        if (
-            voucher is None
-            or (voucher.starts_at is not None and voucher.starts_at > now)
-            or (voucher.ends_at is not None and voucher.ends_at < now)
-            or total < voucher.min_purchase
-        ):
+        if voucher is None or not voucher.allows(total, now):
             raise PaymentRejected("Voucher tidak valid")
         return PaymentFields(voucher_code=code)
 
 
 PAYMENT_RULES: Mapping[str, PaymentRule] = {
-    "cash": cash,
-    "qris": qris,
-    "edc": edc,
+    "cash": CashRule(),
+    "qris": QrisRule(),
+    "edc": EdcRule(),
     "debit": non_cash,
     "credit": non_cash,
     "wallet": non_cash,
