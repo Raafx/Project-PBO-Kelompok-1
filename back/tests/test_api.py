@@ -1,4 +1,10 @@
+from datetime import UTC, datetime, timedelta
+
 from fastapi.testclient import TestClient
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.models import Promotion, Voucher
 
 
 def checkout_payload(**payment_overrides: object) -> dict:
@@ -87,12 +93,73 @@ def test_checkout_rejects_cashier_identity_different_from_login(
 
 
 def test_checkout_rejects_insufficient_cash(client: TestClient) -> None:
+    product_url = "/api/v1/products/barcode/0089686010947"
+    stock_before = client.get(product_url).json()["stock"]
     response = client.post(
         "/api/v1/sales/checkout",
         json=checkout_payload(received_amount=10_000),
     )
     assert response.status_code == 422
     assert response.json()["detail"] == "Uang diterima kurang"
+    assert client.get(product_url).json()["stock"] == stock_before
+
+
+def test_quote_and_checkout_use_the_same_promotion(
+    client: TestClient, session: Session
+) -> None:
+    now = datetime.now(UTC).replace(tzinfo=None)
+    promotion = Promotion(
+        code="PROMO-DEMO",
+        name="Promo demo",
+        promotion_type="percent",
+        value=25,
+        min_quantity=1,
+        starts_at=now - timedelta(days=1),
+        ends_at=now + timedelta(days=1),
+    )
+    session.add(promotion)
+    session.commit()
+    payload = checkout_payload(method="qris", confirmed=True, approval_code="QRIS-1234")
+    product_url = "/api/v1/products/barcode/0089686010947"
+    stock_before = client.get(product_url).json()["stock"]
+    quote = client.post("/api/v1/sales/quote", json={"items": payload["items"]})
+    assert quote.status_code == 200
+    assert quote.json() == {"subtotal": 24_000, "discount": 6_000, "tax": 0, "total": 18_000}
+
+    promotion.value = 50
+    session.commit()
+    payload["expected_total"] = quote.json()["total"]
+    rejected = client.post("/api/v1/sales/checkout", json=payload)
+    assert rejected.status_code == 409
+    assert client.get(product_url).json()["stock"] == stock_before
+
+    payload["expected_total"] = 12_000
+    completed = client.post("/api/v1/sales/checkout", json=payload)
+    assert completed.status_code == 201
+    assert completed.json()["total"] == 12_000
+    assert completed.json()["payment"]["amount"] == 12_000
+    assert client.get(product_url).json()["stock"] == stock_before - 2
+
+
+def test_voucher_preview_matches_checkout_for_expired_and_valid_voucher(
+    client: TestClient, session: Session
+) -> None:
+    voucher = session.scalars(select(Voucher)).one()
+    now = datetime.now(UTC).replace(tzinfo=None)
+    voucher.min_purchase = 10_000
+    voucher.ends_at = now - timedelta(days=1)
+    session.commit()
+    preview = {"code": voucher.code.lower(), "total": 24_000}
+    payload = checkout_payload(method="voucher", voucher_code=voucher.code)
+    assert client.post("/api/v1/vouchers/validate", json=preview).json()["valid"] is False
+    assert client.post("/api/v1/sales/checkout", json=payload).status_code == 422
+
+    voucher.ends_at = now + timedelta(days=1)
+    session.commit()
+    assert client.post("/api/v1/vouchers/validate", json=preview).json()["valid"] is True
+    completed = client.post("/api/v1/sales/checkout", json=payload)
+    assert completed.status_code == 201
+    assert completed.json()["payment"]["voucher_code"] == voucher.code
 
 
 def test_qris_requires_confirmation(client: TestClient) -> None:

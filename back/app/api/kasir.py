@@ -14,19 +14,23 @@ from sqlalchemy.orm import Session
 
 from app.api.admin import Actor, require_permission
 from app.database import get_db
-from app.models import Member, Product, Sale, Voucher
+from app.models import Member, Product, Sale
 from app.schemas import (
     CheckoutCreate,
     HoldCreate,
     MemberRead,
+    PaymentCreate,
+    PaymentMethod,
     ProductRead,
+    SaleQuote,
+    SaleQuoteCreate,
     SaleRead,
     VoucherResult,
     VoucherValidate,
 )
 from app.services.payment_repository import SqlAlchemyVoucherFinder
-from app.services.payment_rules import payment_rules
-from app.services.sales import checkout, hold
+from app.services.payment_rules import PaymentRejected, VoucherRule, payment_rules
+from app.services.sales import checkout, hold, quote_cart
 
 router = APIRouter(dependencies=[Depends(require_permission("pos.access"))])
 DbSession = Annotated[Session, Depends(get_db)]
@@ -85,12 +89,17 @@ def member_by_phone(phone: str, session: DbSession) -> Member:
 @router.post("/vouchers/validate", response_model=VoucherResult)
 def validate_voucher(payload: VoucherValidate, session: DbSession) -> VoucherResult:
     code = payload.code.strip().upper()
-    voucher = session.scalar(
-        select(Voucher).where(Voucher.code == code, Voucher.is_active.is_(True))
-    )
-    if voucher is None or payload.total < voucher.min_purchase:
-        return VoucherResult(valid=False, code=code, message="Voucher tidak valid")
+    rule = VoucherRule(SqlAlchemyVoucherFinder(session))
+    try:
+        rule(PaymentCreate(method=PaymentMethod.voucher, voucher_code=code), payload.total)
+    except PaymentRejected as exc:
+        return VoucherResult(valid=False, code=code, message=str(exc))
     return VoucherResult(valid=True, code=code, message="Voucher dapat digunakan")
+
+
+@router.post("/sales/quote", response_model=SaleQuote)
+def create_sale_quote(payload: SaleQuoteCreate, session: DbSession) -> SaleQuote:
+    return quote_cart(session, payload.items)
 
 
 @router.post("/sales/checkout", response_model=SaleRead, status_code=status.HTTP_201_CREATED)
@@ -104,7 +113,10 @@ def create_checkout(
 ) -> Sale:
     _ensure_own_cashier(actor, payload.cashier_code)
     rules = payment_rules(SqlAlchemyVoucherFinder(session))
-    return checkout(session, payload, idempotency_key, rules)
+    try:
+        return checkout(session, payload, idempotency_key, rules)
+    except PaymentRejected as exc:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, str(exc)) from exc
 
 
 @router.post("/sales/hold", response_model=SaleRead, status_code=status.HTTP_201_CREATED)

@@ -948,13 +948,18 @@ sequenceDiagram
     participant Jual as Layanan Kasir
     participant DB as Database
 
-    Kasir->>POS: Scan produk dan pilih pembayaran
-    POS->>API: Kirim DataTransaksi
-    API->>Jual: bayar(dataBelanja, dataBayar)
+    Kasir->>POS: Scan produk
+    POS->>API: POST /sales/quote
+    API->>Jual: quote_cart()
+    Jual->>DB: Baca harga, stok, promo, dan pajak
+    Jual-->>POS: Subtotal, diskon, pajak, dan total
+    Kasir->>POS: Pilih dan konfirmasi pembayaran
+    POS->>API: POST /sales/checkout dengan expected_total
+    API->>Jual: checkout()
     Jual->>DB: Kunci dan baca produk
     DB-->>Jual: Harga, promo, dan stok
     Jual->>Jual: Hitung diskon, pajak, dan total
-    Jual->>Jual: Validasi Tunai / QRIS / EDC
+    Jual->>Jual: Cocokkan total dan panggil strategi pembayaran
 
     alt Data valid dan stok cukup
         Jual->>DB: Simpan transaksi dan pembayaran
@@ -964,7 +969,11 @@ sequenceDiagram
         Jual-->>API: HasilTransaksi
         API-->>POS: Nomor transaksi dan struk
         POS-->>Kasir: Tampilkan struk
-    else Data tidak valid
+    else Total berubah
+        API-->>POS: Status 409
+        POS->>API: Ambil total terbaru
+        POS-->>Kasir: Minta konfirmasi nominal terbaru
+    else Pembayaran atau keranjang tidak valid
         Jual-->>API: Pesan kesalahan
         API-->>POS: Status 422
         POS-->>Kasir: Tampilkan penyebab
@@ -1179,17 +1188,28 @@ mempermudah UML, tetapi bukan class Python baru yang ditambahkan ke aplikasi.
 
 | Pilar | Penerapan pada MYMARKET |
 | --- | --- |
-| Enkapsulasi | Password, token, aturan stok, pembayaran, serta laporan ditangani melalui model dan service. Halaman tidak mengubah database secara langsung. |
-| Abstraksi | Halaman cukup memanggil operasi seperti `bayar`, `buatPesanan`, `koreksiStok`, atau `buatRingkasan`; detail query disembunyikan di backend. |
-| Inheritance | Model utama mewarisi `Base` dan banyak model mewarisi `TimestampMixin`. Data checkout dan hold mewarisi data dasar transaksi. |
-| Polimorfisme | Bentuk data turunan dapat diperlakukan sebagai data transaksi dasar. Variasi pembayaran saat ini memakai metode yang sama tetapi implementasinya masih berupa percabangan pada service. |
+| Enkapsulasi | `VoucherTerms.allows()` menyatukan aturan minimum transaksi dan masa berlaku voucher. `SaleItem.gross_profit` mengekspos laba terhitung melalui properti. |
+| Abstraksi | `PaymentStrategy` mendeklarasikan method abstrak `__call__()`. `VoucherFinder` mendeklarasikan antarmuka pencarian voucher. |
+| Inheritance | `CashRule`, `QrisRule`, `EdcRule`, dan `VoucherRule` mewarisi `PaymentStrategy`. Model SQLAlchemy mewarisi `Base` dan banyak model memakai `TimestampMixin`. |
+| Polimorfisme | `validate_payment()` mengambil aturan dari pemetaan lalu memanggil `rule(payment, total)`. Implementasi validasi dan hasilnya mengikuti metode yang dipilih kasir. |
 
-Catatan akademik: pembayaran Tunai, QRIS, dan EDC pada implementasi sekarang belum
-menggunakan class turunan yang meng-override metode. Karena itu, bagian tersebut
-lebih tepat disebut variasi perilaku berbasis kondisi. Jika diperlukan untuk tugas
-PBO murni, bagian itu dapat dikembangkan menjadi `PembayaranTunai`,
-`PembayaranQRIS`, dan `PembayaranEDC` yang semuanya mengimplementasikan
-`validasi()`.
+```mermaid
+classDiagram
+    class PaymentStrategy {
+        <<abstract>>
+        +__call__(payment, total) PaymentFields
+    }
+    class VoucherFinder {
+        <<interface>>
+        +find_active(code) VoucherTerms
+    }
+    PaymentStrategy <|-- CashRule
+    PaymentStrategy <|-- QrisRule
+    PaymentStrategy <|-- EdcRule
+    PaymentStrategy <|-- VoucherRule
+    VoucherRule --> VoucherFinder
+    VoucherFinder <|.. SqlAlchemyVoucherFinder
+```
 
 ## 21. Lokasi Kode Utama
 
